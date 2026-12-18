@@ -49,5 +49,8 @@ export default defineManifest({
     },
   ],
   permissions: ['sidePanel', 'storage'],
-
+  host_permissions: [
+    'https://nominatim.openstreetmap.org/*',
+    'https://maps.googleapis.com/*',
+  ],
 })

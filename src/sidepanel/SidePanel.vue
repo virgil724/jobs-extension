@@ -1,66 +1,67 @@
 <script setup lang="ts">
-
 import '@/assets/index.css'
-import { Tabs, TabsContent, TabsTrigger, TabsList } from '@/components/ui/tabs';
-import { Card, CardContent, CardTitle, CardHeader } from '@/components/ui/card';
+import { Tabs, TabsContent, TabsTrigger, TabsList } from '@/components/ui/tabs'
+import { Card, CardContent, CardTitle, CardHeader } from '@/components/ui/card'
 
-import { ref, onMounted } from 'vue'
-import Map, { NWorkDetail } from '@/components/Map.vue';
-import WorkTable from '@/components/WorkTable.vue';
-import { WorkDetail } from '@/contentScript/104';
-const countSync = ref(0)
-const link = ref('https://github.com/guocaoyi/create-chrome-ext')
+import { ref, onMounted, onUnmounted } from 'vue'
+import Map, { type NWorkDetail } from '@/components/Map.vue'
+import WorkTable from '@/components/WorkTable.vue'
+import type { WorkDetail } from '@/contentScript/104'
+import type { Coords } from '@/lib/geocoding'
+
 const jobs = ref<Array<NWorkDetail>>([])
-const tabs = ref("job-list")
-const center = ref<Coords | undefined>(undefined)
+const tabs = ref('job-list')
+const center = ref<Coords | null>(null)
+
 interface DWorkDetail {
   [key: number]: WorkDetail
-
 }
+
 function convertToTabArray(tabData: DWorkDetail): Array<NWorkDetail> {
   return Object.entries(tabData).map(([tabId, data]) => ({
-    tabId: parseInt(tabId, 10),  // Convert tabId to integer
-    ...data
-  }));
+    ...data,
+    tabId: parseInt(tabId, 10),
+    coords: data.coords ?? null,
+  }))
 }
+
 const updateJobs = () => {
   chrome.storage.session.get(['tabData'], (result) => {
-    let tabData = result.tabData || {};
+    const tabData = (result.tabData as DWorkDetail) || {}
     jobs.value = convertToTabArray(tabData)
   })
 }
-chrome.runtime.onMessage.addListener((request) => {
 
+const handleRuntimeMessage = (request: { type?: string }) => {
   if (request.type === 'updateJob') {
-    console.log("getUpdate")
     updateJobs()
   }
-})
-
-onMounted(() => {
-  chrome.storage.sync.get(['count'], (result) => {
-    countSync.value = result.count ?? 0
-  })
-
-  updateJobs()
-
-  chrome.runtime.onMessage.addListener((request) => {
-    if (request.type === 'COUNT') {
-      countSync.value = request?.count ?? 0
-    }
-
-  })
-})
-
-interface Coords {
-  lat: number;
-  lng: number;
 }
 
-const setCenter = (tabId: number, coords: Coords): void => {
+onMounted(() => {
+  updateJobs()
+  chrome.runtime.onMessage.addListener(handleRuntimeMessage)
+})
+
+onUnmounted(() => {
+  chrome.runtime.onMessage.removeListener(handleRuntimeMessage)
+})
+
+const setCenter = (tabId: number, coords: Coords | null): void => {
+  if (!coords) {
+    return
+  }
   chrome.tabs.update(tabId, { active: true })
-  center.value = coords;
-  tabs.value = 'map';
+  // Create a fresh object so clicking locate always triggers Map's center watcher
+  center.value = { lat: coords.lat, lng: coords.lng }
+  tabs.value = 'map'
+}
+
+const retryGeocode = (tabId: number): void => {
+  chrome.runtime.sendMessage({ type: 'retryGeocode', tabId }, () => {
+    void chrome.runtime.lastError
+    updateJobs()
+  })
 }
 </script>
 
@@ -79,7 +80,7 @@ const setCenter = (tabId: number, coords: Coords): void => {
       <TabsContent value="map">
         <Card>
           <CardContent :style="{ height: '90vh', padding: '5px' }">
-            <Map v-model:jobs="jobs" :center></Map>
+            <Map v-model:jobs="jobs" :center="center"></Map>
           </CardContent>
         </Card>
       </TabsContent>
@@ -90,12 +91,14 @@ const setCenter = (tabId: number, coords: Coords): void => {
             <CardTitle>工作列表</CardTitle>
           </CardHeader>
           <CardContent class="space-y-2">
-            <WorkTable v-model:jobs="jobs" @set-center="setCenter"></WorkTable>
+            <WorkTable
+              v-model:jobs="jobs"
+              @set-center="setCenter"
+              @retry-geocode="retryGeocode"
+            ></WorkTable>
           </CardContent>
-
         </Card>
       </TabsContent>
-
     </Tabs>
   </main>
 </template>

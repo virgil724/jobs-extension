@@ -1,126 +1,195 @@
 <script setup lang="ts">
-import L from "leaflet";
-import "leaflet/dist/leaflet.css";
+import L from 'leaflet'
+import 'leaflet/dist/leaflet.css'
 
 // https://cescobaz.com/2023/06/14/setup-leaflet-with-svelte-and-vite/
-import markerIconUrl from "leaflet/dist/images/marker-icon.png";
-import markerIconRetinaUrl from "leaflet/dist/images/marker-icon-2x.png";
-import markerShadowUrl from "leaflet/dist/images/marker-shadow.png";
+import markerIconUrl from 'leaflet/dist/images/marker-icon.png'
+import markerIconRetinaUrl from 'leaflet/dist/images/marker-icon-2x.png'
+import markerShadowUrl from 'leaflet/dist/images/marker-shadow.png'
 
+import { onMounted, onUnmounted, watch, computed } from 'vue'
+import type { WorkDetail } from '@/contentScript/104'
+import type { Coords } from '@/lib/geocoding'
 
-import { ref, defineProps, onMounted, onUnmounted, watch, computed } from 'vue'
-import { WorkDetail } from "@/contentScript/104";
 export interface NWorkDetail extends WorkDetail {
   tabId: number
-  coords: { lat: number, lng: number }
+  coords: Coords | null
 }
-const jobs = defineModel('jobs', { type: Array<NWorkDetail>, required: true })
-const { center } = defineProps(['center'])
-const computeCenter = computed(() => {
-  if (center) {
-    return center
-  } else {
-    // Calculate the center from jobs
-    if (jobs.value.length === 0) {
-      return { lat: 0, lng: 0 } // Default center if no jobs
-    }
-    // 有時候ContentScript 會抓不到東西 造成這邊job.coords.lat undefined
-    // 問題未知
 
-    const sumLat = jobs.value.reduce((sum, job) => sum + job.coords.lat, 0)
-    const sumLng = jobs.value.reduce((sum, job) => sum + job.coords.lng, 0)
-    const count = jobs.value.length
+const DEFAULT_CENTER: Coords = { lat: 25.033, lng: 121.5654 }
+const DEFAULT_ZOOM = 13
+const FOCUSED_ZOOM = 15
 
-    return {
-      lat: sumLat / count,
-      lng: sumLng / count
-    }
+const jobs = defineModel<Array<NWorkDetail>>('jobs', { required: true })
+const props = defineProps<{
+  center?: Coords | null
+}>()
+
+function hasValidCoords(coords: Coords | null | undefined): coords is Coords {
+  return (
+    coords !== null &&
+    coords !== undefined &&
+    typeof coords.lat === 'number' &&
+    typeof coords.lng === 'number' &&
+    Number.isFinite(coords.lat) &&
+    Number.isFinite(coords.lng)
+  )
+}
+
+const computeCenter = computed<Coords>(() => {
+  if (hasValidCoords(props.center)) {
+    return props.center
+  }
+
+  const validJobs = jobs.value.filter((job) => hasValidCoords(job.coords))
+  if (validJobs.length === 0) {
+    return DEFAULT_CENTER
+  }
+
+  const sumLat = validJobs.reduce((sum, job) => sum + (job.coords as Coords).lat, 0)
+  const sumLng = validJobs.reduce((sum, job) => sum + (job.coords as Coords).lng, 0)
+
+  return {
+    lat: sumLat / validJobs.length,
+    lng: sumLng / validJobs.length,
   }
 })
-const markers = ref<Array<L.Marker>>([]);
+
+let map: L.Map | null = null
+let invalidateTimer: number | null = null
+const markers = new Map<number, L.Marker>()
 
 function handlePopupButtonClick(jobId: number) {
   chrome.tabs.update(jobId, { active: true })
-  // Add your logic here
 }
 
-const createMarker = (job: NWorkDetail) => {
-  const { lat, lng } = job.coords || { lat: 0, lng: 0 }
-  const marker = L.marker([lat, lng]).addTo(map);
-  const popupContent = L.DomUtil.create('div');
-  popupContent.innerHTML = `
-    <b>${job.jobTitle}</b><br>${job.addr}<br>
-    <button id="popupButton_${job.tabId}">Select Job</button>
-  `;
-  // @ts-ignore
-  L.DomEvent.on(popupContent.querySelector(`#popupButton_${job.tabId}`), 'click', () => {
-    handlePopupButtonClick(job.tabId);
-  });
+function buildPopupContent(job: NWorkDetail): HTMLElement {
+  const popupContent = L.DomUtil.create('div')
 
-  marker.bindPopup(popupContent);
+  const titleEl = document.createElement('strong')
+  titleEl.textContent = job.jobTitle || 'Untitled Job'
+  popupContent.appendChild(titleEl)
 
-  return marker;
-};
+  popupContent.appendChild(document.createElement('br'))
 
-const updateMarkers = (newJobs: Array<NWorkDetail>, oldJobs: Array<NWorkDetail>) => {
-  // Remove old markers
-  console.log(oldJobs)
-  oldJobs.forEach((oldJob) => {
-    if (!newJobs.some(newJob => newJob.tabId === oldJob.tabId)) {
-      const marker = markers.value.find(marker => marker.getLatLng().lat === oldJob.coords.lat && marker.getLatLng().lng === oldJob.coords.lng);
-      if (marker) {
-        //@ts-ignore
-        map.removeLayer(marker);
-        markers.value = markers.value.filter(m => m !== marker);
+  const addrEl = document.createElement('span')
+  addrEl.textContent = job.addr || ''
+  popupContent.appendChild(addrEl)
+
+  popupContent.appendChild(document.createElement('br'))
+
+  const buttonEl = document.createElement('button')
+  buttonEl.type = 'button'
+  buttonEl.id = `popupButton_${job.tabId}`
+  buttonEl.textContent = 'Select Job'
+  buttonEl.style.marginTop = '4px'
+  L.DomEvent.on(buttonEl, 'click', () => {
+    handlePopupButtonClick(job.tabId)
+  })
+  popupContent.appendChild(buttonEl)
+
+  return popupContent
+}
+
+function createMarker(job: NWorkDetail): L.Marker | null {
+  if (!map || !hasValidCoords(job.coords)) {
+    return null
+  }
+
+  const marker = L.marker([job.coords.lat, job.coords.lng]).addTo(map)
+  marker.bindPopup(buildPopupContent(job))
+  return marker
+}
+
+function syncMarkers(currentJobs: Array<NWorkDetail>) {
+  if (!map) return
+
+  const validTabIds = new Set<number>()
+  currentJobs.forEach((job) => {
+    if (hasValidCoords(job.coords)) {
+      validTabIds.add(job.tabId)
+    }
+  })
+
+  // Remove markers for deleted jobs or jobs whose coordinates became null
+  for (const [tabId, marker] of markers.entries()) {
+    if (!validTabIds.has(tabId)) {
+      map.removeLayer(marker)
+      markers.delete(tabId)
+    }
+  }
+
+  // Add or update markers for jobs with valid coordinates
+  currentJobs.forEach((job) => {
+    if (!hasValidCoords(job.coords)) {
+      return
+    }
+
+    const existing = markers.get(job.tabId)
+    if (existing) {
+      const existingLatLng = existing.getLatLng()
+      if (existingLatLng.lat !== job.coords.lat || existingLatLng.lng !== job.coords.lng) {
+        existing.setLatLng([job.coords.lat, job.coords.lng])
+        existing.setPopupContent(buildPopupContent(job))
       }
+      return
     }
-  });
 
-  // Add new markers
-  newJobs.forEach((newJob) => {
-    if (!oldJobs.some(oldJob => oldJob.tabId === newJob.tabId)) {
-      const marker = createMarker(newJob);
-      markers.value.push(marker);
+    const marker = createMarker(job)
+    if (marker) {
+      markers.set(job.tabId, marker)
     }
-  });
-};
+  })
+}
 
-let map: L.Map;
+watch(
+  () => props.center,
+  (newCenter) => {
+    if (map && hasValidCoords(newCenter)) {
+      map.setView([newCenter.lat, newCenter.lng], Math.max(map.getZoom(), FOCUSED_ZOOM))
+    }
+  },
+)
 
+watch(
+  jobs,
+  (newJobs) => {
+    syncMarkers(newJobs)
+  },
+  { deep: true },
+)
 
 onMounted(() => {
-  const initialCenter = computeCenter.value;
+  const initialCenter = computeCenter.value
+  const initialZoom = hasValidCoords(props.center) ? FOCUSED_ZOOM : DEFAULT_ZOOM
 
-
-  map = L.map("map").setView([initialCenter.lat, initialCenter.lng], 13);
-  L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png", {
+  map = L.map('map').setView([initialCenter.lat, initialCenter.lng], initialZoom)
+  L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
     maxZoom: 18,
-    attribution: "© OpenStreetMap",
-  }).addTo(map);
-  setTimeout(() => map.invalidateSize(), 100)
-  L.Icon.Default.prototype.options.iconUrl = markerIconUrl;
-  L.Icon.Default.prototype.options.iconRetinaUrl = markerIconRetinaUrl;
-  L.Icon.Default.prototype.options.shadowUrl = markerShadowUrl;
-  L.Icon.Default.imagePath = ""; // necessary to avoid Leaflet adds some prefix to image path.
-  // Initialize markers
-  if (jobs.value) {
-    jobs.value.forEach(job => {
-      const marker = createMarker(job);
-      markers.value.push(marker);
-    });
-  }
-  watch(
-    () => [...jobs.value],
-    (newJobs, oldJobs) => {
-      updateMarkers(newJobs, oldJobs);
-    },
-    { deep: true }
-  );
-});
-onUnmounted(() => {
-  console.log(map.getCenter())
+    attribution: '© OpenStreetMap',
+  }).addTo(map)
+
+  invalidateTimer = window.setTimeout(() => {
+    map?.invalidateSize()
+  }, 100)
+
+  L.Icon.Default.prototype.options.iconUrl = markerIconUrl
+  L.Icon.Default.prototype.options.iconRetinaUrl = markerIconRetinaUrl
+  L.Icon.Default.prototype.options.shadowUrl = markerShadowUrl
+  L.Icon.Default.imagePath = '' // necessary to avoid Leaflet adds some prefix to image path.
+
+  syncMarkers(jobs.value)
 })
 
+onUnmounted(() => {
+  if (invalidateTimer !== null) {
+    window.clearTimeout(invalidateTimer)
+    invalidateTimer = null
+  }
+  markers.clear()
+  map?.remove()
+  map = null
+})
 </script>
 
 <template>
@@ -132,6 +201,5 @@ onUnmounted(() => {
   width: 100%;
   height: 100%;
   border: 3px green solid;
-
 }
 </style>
