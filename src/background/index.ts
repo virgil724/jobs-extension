@@ -77,7 +77,11 @@ async function handleSaveData(tabId: number, workDetail: WorkDetail) {
     const savedJobs = await getLocalSavedJobs()
     const existing = savedJobs[jobId]
     if (existing) {
-      savedJobs[jobId] = buildSavedJobRecord(normalizedDetail, existing)
+      savedJobs[jobId] = buildSavedJobRecord(
+        normalizedDetail,
+        existing,
+        existing.savedAt,
+      )
       await setLocalSavedJobs(savedJobs)
     }
   })
