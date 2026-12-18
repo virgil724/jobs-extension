@@ -1,81 +1,191 @@
+import {
+  ADDRESS_CACHE_STORAGE_KEY,
+  GOOGLE_MAPS_API_KEY_STORAGE_KEY,
+  resolveAddress,
+  type Coords,
+} from '@/lib/geocoding'
+import type { WorkDetail } from '@/contentScript/104'
+
 console.log('background is running')
+
+function notifyJobUpdate() {
+  chrome.runtime.sendMessage({ type: 'updateJob' }, () => {
+    // Ignore errors when no extension page (e.g. side panel) is open to receive updates
+    void chrome.runtime.lastError
+  })
+}
+
+function getAddressCache(): Promise<Record<string, Coords>> {
+  return new Promise((resolve) => {
+    chrome.storage.local.get([ADDRESS_CACHE_STORAGE_KEY], (result) => {
+      resolve((result[ADDRESS_CACHE_STORAGE_KEY] as Record<string, Coords>) || {})
+    })
+  })
+}
+
+function setAddressCache(cache: Record<string, Coords>): Promise<void> {
+  return new Promise((resolve) => {
+    chrome.storage.local.set({ [ADDRESS_CACHE_STORAGE_KEY]: cache }, () => {
+      resolve()
+    })
+  })
+}
+
+function getGoogleApiKey(): Promise<string> {
+  return new Promise((resolve) => {
+    chrome.storage.sync.get([GOOGLE_MAPS_API_KEY_STORAGE_KEY], (result) => {
+      const value = result[GOOGLE_MAPS_API_KEY_STORAGE_KEY]
+      resolve(typeof value === 'string' ? value : '')
+    })
+  })
+}
+
+function getTabData(): Promise<Record<number, WorkDetail>> {
+  return new Promise((resolve) => {
+    chrome.storage.session.get(['tabData'], (result) => {
+      resolve((result.tabData as Record<number, WorkDetail>) || {})
+    })
+  })
+}
+
+function setTabData(tabData: Record<number, WorkDetail>): Promise<void> {
+  return new Promise((resolve) => {
+    chrome.storage.session.set({ tabData }, () => {
+      resolve()
+    })
+  })
+}
+
+function geocodeAddress(addr: string) {
+  return resolveAddress(addr, {
+    getCache: getAddressCache,
+    setCache: setAddressCache,
+    getGoogleApiKey,
+  })
+}
+
 chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
   if (request.type === 'COUNT') {
     console.log('background has received a message from popup, and count is ', request?.count)
+    return false
   }
-  if (request.type === "saveData") {
-    if (request.workDetail) {
-      const tabId = sender.tab?.id || 0;
-      const workDetail = request.workDetail;
-      chrome.storage.session.get(['tabData'], function (result) {
-        let tabData = result.tabData || {};
-        tabData[tabId] = workDetail;
 
-        chrome.storage.session.set({ tabData: tabData }, function () {
-          console.log(`Data saved for tab ${tabId}`);
-          sendResponse({ status: 'Data saved' });
-        });
-      });
+  if (request.type === 'saveData') {
+    if (!request.workDetail) {
+      sendResponse({ error: 'Missing workDetail' })
+      return false
     }
 
-  }
-  if (request.type === 'geocode') {
-    const geocodeUrl = 'https://maps.googleapis.com/maps/api/geocode/json'
-    const apiKey = '***REMOVED***'
+    const tabId = sender.tab?.id ?? request.tabId ?? 0
+    const workDetail = request.workDetail as WorkDetail
 
-    const addr = request.addr;
+    getTabData()
+      .then((tabData) => {
+        tabData[tabId] = workDetail
+        return setTabData(tabData)
+      })
+      .then(() => {
+        console.log(`Data saved for tab ${tabId}`)
+        sendResponse({ status: 'Data saved' })
+      })
+      .catch((error) => {
+        const message = error instanceof Error ? error.message : 'Failed to save tab data'
+        sendResponse({ error: message })
+      })
 
-    chrome.storage.local.get(['addressCache'], function (result) {
-      const addressCache = result.addressCache || {};
-
-      if (addressCache[addr]) {
-
-        sendResponse({ coords: addressCache[addr] });
-      } else {
-        fetch(`${geocodeUrl}?address=${encodeURIComponent(addr)}&key=${apiKey}`)
-          .then(response => response.json())
-          .then(data => {
-            if (data.status === 'OK') {
-              const location = data.results[0].geometry.location;
-              addressCache[addr] = location;
-
-              chrome.storage.local.set({ addressCache: addressCache }, function () {
-                sendResponse({ coords: location });
-              });
-            } else {
-              sendResponse({ error: 'Geocoding failed' });
-            }
-          })
-          .catch(error => {
-            sendResponse({ error: error.message });
-          });
-      }
-    });
-    //我也不知道為什麼要return true
     return true
   }
 
+  if (request.type === 'geocode') {
+    const addr = typeof request.addr === 'string' ? request.addr : ''
+
+    geocodeAddress(addr)
+      .then((result) => {
+        sendResponse(result)
+      })
+      .catch((error) => {
+        const message = error instanceof Error ? error.message : 'Geocoding failed'
+        sendResponse({ error: message })
+      })
+
+    return true
+  }
+
+  if (request.type === 'retryGeocode') {
+    const tabId = Number(request.tabId)
+    if (!Number.isFinite(tabId)) {
+      sendResponse({ error: 'Invalid tabId' })
+      return false
+    }
+
+    ;(async () => {
+      const tabData = await getTabData()
+      const existingJob = tabData[tabId]
+      if (!existingJob) {
+        sendResponse({ error: 'Job entry no longer exists.' })
+        return
+      }
+
+      tabData[tabId] = {
+        ...existingJob,
+        geocodeStatus: 'pending',
+        geocodeError: null,
+      }
+      await setTabData(tabData)
+      notifyJobUpdate()
+
+      const result = await geocodeAddress(existingJob.addr || '')
+      const latestTabData = await getTabData()
+      const latestJob = latestTabData[tabId]
+      if (!latestJob) {
+        sendResponse({ error: 'Job tab was closed during geocoding.' })
+        return
+      }
+
+      if (result.coords) {
+        latestTabData[tabId] = {
+          ...latestJob,
+          coords: result.coords,
+          geocodeStatus: 'success',
+          geocodeError: null,
+        }
+      } else {
+        latestTabData[tabId] = {
+          ...latestJob,
+          coords: null,
+          geocodeStatus: 'error',
+          geocodeError: result.error || 'Geocoding failed.',
+        }
+      }
+
+      await setTabData(latestTabData)
+      notifyJobUpdate()
+      sendResponse(result)
+    })().catch((error) => {
+      const message = error instanceof Error ? error.message : 'Retry geocoding failed'
+      sendResponse({ error: message })
+    })
+
+    return true
+  }
+
+  return false
 })
 
-
-
-chrome.tabs.onRemoved.addListener((tabId, removeInfo) => {
-  chrome.storage.session.get(['tabData'], function (result) {
-    let tabData = result.tabData || {};
+chrome.tabs.onRemoved.addListener((tabId) => {
+  chrome.storage.session.get(['tabData'], (result) => {
+    const tabData = (result.tabData as Record<number, WorkDetail>) || {}
     if (tabData[tabId]) {
-      delete tabData[tabId];
+      delete tabData[tabId]
 
-      chrome.storage.session.set({ tabData: tabData }, function () {
-        console.log(`Data for tab ${tabId} removed`);
-
-        chrome.runtime.sendMessage({ type: "updateJob" })
-
-
-      });
+      chrome.storage.session.set({ tabData }, () => {
+        console.log(`Data for tab ${tabId} removed`)
+        notifyJobUpdate()
+      })
     }
-  });
-});
+  })
+})
 
 chrome.sidePanel
   .setPanelBehavior({ openPanelOnActionClick: true })
-  .catch((error) => console.error(error));
+  .catch((error) => console.error(error))
