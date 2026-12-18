@@ -104,10 +104,10 @@ const workDetail: WorkDetail = {
     reqs: extractRequirements(selectors.reqs)
 };
 chrome.runtime.sendMessage({ type: 'geocode', addr: workDetail.addr }, function (response) {
-    if (response.coords) {
+    if (response?.coords) {
         workDetail.coords = response.coords;
     } else {
-        console.error('Geocoding error:', response.error);
+        console.error('Geocoding error:', response?.error);
     }
     chrome.runtime.sendMessage({
         type: "saveData",
