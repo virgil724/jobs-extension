@@ -16,7 +16,6 @@ export const GOOGLE_MAPS_API_KEY_STORAGE_KEY = 'googleMapsApiKey'
 
 const NOMINATIM_SEARCH_URL = 'https://nominatim.openstreetmap.org/search'
 const GOOGLE_GEOCODE_URL = 'https://maps.googleapis.com/maps/api/geocode/json'
-const NOMINATIM_USER_AGENT = 'jobs-extension/0.0.0 (104.com.tw job mapper)'
 const NOMINATIM_MIN_INTERVAL_MS = 1000
 
 /**
@@ -98,7 +97,6 @@ async function queryNominatimOnce(
         headers: {
           Accept: 'application/json',
           'Accept-Language': 'zh-TW,zh;q=0.9,en;q=0.8',
-          'User-Agent': NOMINATIM_USER_AGENT,
         },
       })
     } catch (error) {

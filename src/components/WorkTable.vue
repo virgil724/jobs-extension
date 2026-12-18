@@ -20,6 +20,15 @@
           >
             <Loader2 class="h-3 w-3 animate-spin" />
             <span>Locating address...</span>
+            <Button
+              variant="outline"
+              size="xs"
+              class="h-6 gap-1 px-2 text-xs text-foreground"
+              @click="$emit('retry-geocode', job.tabId)"
+            >
+              <RotateCw class="h-3 w-3" />
+              Retry
+            </Button>
           </div>
           <div
             v-else-if="!job.coords"

@@ -182,21 +182,19 @@ function waitForHydration(selectors: Selectors, timeoutMs: number = HYDRATION_TI
   })
 }
 
-function saveWorkDetail(workDetail: WorkDetail) {
-  chrome.runtime.sendMessage(
-    {
-      type: 'saveData',
-      workDetail,
-    },
-    () => {
-      if (chrome.runtime.lastError) {
-        return
+function saveWorkDetail(workDetail: WorkDetail): Promise<void> {
+  // Snapshot so later mutations of workDetail cannot alter an in-flight message.
+  const snapshot = { ...workDetail }
+  return new Promise((resolve) => {
+    chrome.runtime.sendMessage({ type: 'saveData', workDetail: snapshot }, () => {
+      if (!chrome.runtime.lastError) {
+        chrome.runtime.sendMessage({ type: 'updateJob' }, () => {
+          void chrome.runtime.lastError
+        })
       }
-      chrome.runtime.sendMessage({ type: 'updateJob' }, () => {
-        void chrome.runtime.lastError
-      })
-    },
-  )
+      resolve()
+    })
+  })
 }
 
 async function runExtraction() {
@@ -219,7 +217,7 @@ async function runExtraction() {
     reqs: extractRequirements(selectors.reqs),
   }
 
-  saveWorkDetail(workDetail)
+  const pendingSave = saveWorkDetail(workDetail)
 
   if (!addr) {
     return
@@ -241,7 +239,9 @@ async function runExtraction() {
       workDetail.geocodeError = response.error || 'Unable to locate this address.'
     }
 
-    saveWorkDetail(workDetail)
+    // Save the final result only after the 'pending' save has completed,
+    // so the stale pending state can never overwrite it.
+    void pendingSave.then(() => saveWorkDetail(workDetail))
   })
 }
 

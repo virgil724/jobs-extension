@@ -56,6 +56,23 @@ function setTabData(tabData: Record<number, WorkDetail>): Promise<void> {
   })
 }
 
+// Serializes read-modify-write cycles on session tabData so concurrent
+// saves, retries and tab removals cannot overwrite each other.
+let tabDataLock: Promise<unknown> = Promise.resolve()
+
+function updateTabData<T>(
+  mutate: (tabData: Record<number, WorkDetail>) => T | Promise<T>,
+): Promise<T> {
+  const run = tabDataLock.then(async () => {
+    const tabData = await getTabData()
+    const result = await mutate(tabData)
+    await setTabData(tabData)
+    return result
+  })
+  tabDataLock = run.catch(() => undefined)
+  return run
+}
+
 function geocodeAddress(addr: string) {
   return resolveAddress(addr, {
     getCache: getAddressCache,
@@ -79,11 +96,9 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
     const tabId = sender.tab?.id ?? request.tabId ?? 0
     const workDetail = request.workDetail as WorkDetail
 
-    getTabData()
-      .then((tabData) => {
-        tabData[tabId] = workDetail
-        return setTabData(tabData)
-      })
+    updateTabData((tabData) => {
+      tabData[tabId] = workDetail
+    })
       .then(() => {
         console.log(`Data saved for tab ${tabId}`)
         sendResponse({ status: 'Data saved' })
@@ -119,46 +134,38 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
     }
 
     ;(async () => {
-      const tabData = await getTabData()
-      const existingJob = tabData[tabId]
+      const existingJob = (await getTabData())[tabId]
       if (!existingJob) {
         sendResponse({ error: 'Job entry no longer exists.' })
         return
       }
 
-      tabData[tabId] = {
-        ...existingJob,
-        geocodeStatus: 'pending',
-        geocodeError: null,
-      }
-      await setTabData(tabData)
+      await updateTabData((tabData) => {
+        const job = tabData[tabId]
+        if (job) {
+          tabData[tabId] = { ...job, geocodeStatus: 'pending', geocodeError: null }
+        }
+      })
       notifyJobUpdate()
 
       const result = await geocodeAddress(existingJob.addr || '')
-      const latestTabData = await getTabData()
-      const latestJob = latestTabData[tabId]
-      if (!latestJob) {
+      const found = await updateTabData((tabData) => {
+        const latestJob = tabData[tabId]
+        if (!latestJob) return false
+        tabData[tabId] = result.coords
+          ? { ...latestJob, coords: result.coords, geocodeStatus: 'success', geocodeError: null }
+          : {
+              ...latestJob,
+              coords: null,
+              geocodeStatus: 'error',
+              geocodeError: result.error || 'Geocoding failed.',
+            }
+        return true
+      })
+      if (!found) {
         sendResponse({ error: 'Job tab was closed during geocoding.' })
         return
       }
-
-      if (result.coords) {
-        latestTabData[tabId] = {
-          ...latestJob,
-          coords: result.coords,
-          geocodeStatus: 'success',
-          geocodeError: null,
-        }
-      } else {
-        latestTabData[tabId] = {
-          ...latestJob,
-          coords: null,
-          geocodeStatus: 'error',
-          geocodeError: result.error || 'Geocoding failed.',
-        }
-      }
-
-      await setTabData(latestTabData)
       notifyJobUpdate()
       sendResponse(result)
     })().catch((error) => {
@@ -173,17 +180,20 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
 })
 
 chrome.tabs.onRemoved.addListener((tabId) => {
-  chrome.storage.session.get(['tabData'], (result) => {
-    const tabData = (result.tabData as Record<number, WorkDetail>) || {}
+  let removed = false
+  updateTabData((tabData) => {
     if (tabData[tabId]) {
       delete tabData[tabId]
-
-      chrome.storage.session.set({ tabData }, () => {
-        console.log(`Data for tab ${tabId} removed`)
-        notifyJobUpdate()
-      })
+      removed = true
     }
   })
+    .then(() => {
+      if (removed) {
+        console.log(`Data for tab ${tabId} removed`)
+        notifyJobUpdate()
+      }
+    })
+    .catch((error) => console.error(error))
 })
 
 chrome.sidePanel
