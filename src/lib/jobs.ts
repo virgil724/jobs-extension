@@ -70,12 +70,8 @@ export function createJobId(type: string, urlPath: string): string {
 /**
  * Build the full posting URL for reopening a closed job.
  */
-export function buildJobUrl(type: string, urlPath: string): string {
-  const normalizedPath = normalizeUrlPath(urlPath)
-  if ((type || '104') === '104') {
-    return `https://www.104.com.tw${normalizedPath}`
-  }
-  return `https://www.104.com.tw${normalizedPath}`
+export function buildJobUrl(_type: string, urlPath: string): string {
+  return `https://www.104.com.tw${normalizeUrlPath(urlPath)}`
 }
 
 /**

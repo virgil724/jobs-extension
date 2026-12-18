@@ -10,7 +10,6 @@ import Map from '@/components/Map.vue'
 import WorkTable from '@/components/WorkTable.vue'
 import {
   buildJobUrl,
-  buildSavedJobRecord,
   hasValidCoords,
   mergeJobViews,
   type Coords,
@@ -34,6 +33,13 @@ const openTabsList = computed(() => mergedViews.value.openList)
 const displayedJobs = computed(() =>
   activeFilter.value === 'saved' ? savedJobsList.value : openTabsList.value,
 )
+
+const mapJobs = computed(() => {
+  const byId = new globalThis.Map<string, JobListItem>()
+  for (const job of openTabsList.value) byId.set(job.id, job)
+  for (const job of savedJobsList.value) byId.set(job.id, job)
+  return Array.from(byId.values())
+})
 
 const loadJobs = () => {
   chrome.storage.local.get(['savedJobs'], (localResult) => {
@@ -87,31 +93,16 @@ const saveBookmark = (job: JobListItem) => {
     reqs: job.reqs,
   }
 
+  // All bookmark writes go through the background worker's serialized queue.
   chrome.runtime.sendMessage({ type: 'saveBookmark', workDetail }, () => {
-    if (chrome.runtime.lastError) {
-      // Fallback if background worker is unavailable
-      chrome.storage.local.get(['savedJobs'], (result) => {
-        const nextSaved = { ...((result?.savedJobs as SavedJobsMap) || {}) }
-        nextSaved[job.id] = buildSavedJobRecord(workDetail, nextSaved[job.id])
-        chrome.storage.local.set({ savedJobs: nextSaved }, loadJobs)
-      })
-      return
-    }
+    void chrome.runtime.lastError
     loadJobs()
   })
 }
 
 const removeBookmark = (jobId: string) => {
   chrome.runtime.sendMessage({ type: 'removeBookmark', jobId }, () => {
-    if (chrome.runtime.lastError) {
-      // Fallback if background worker is unavailable
-      chrome.storage.local.get(['savedJobs'], (result) => {
-        const nextSaved = { ...((result?.savedJobs as SavedJobsMap) || {}) }
-        delete nextSaved[jobId]
-        chrome.storage.local.set({ savedJobs: nextSaved }, loadJobs)
-      })
-      return
-    }
+    void chrome.runtime.lastError
     loadJobs()
   })
 }
@@ -199,7 +190,7 @@ const openOptions = () => {
           <Card class="rounded-xl border border-border shadow-none">
             <CardContent :style="{ height: 'calc(100vh - 140px)', padding: '6px' }">
               <Map
-                :jobs="displayedJobs"
+                :jobs="mapJobs"
                 :center="center"
                 @open-job="openJob"
               />
